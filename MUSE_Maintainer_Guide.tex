@@ -1,0 +1,505 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[margin=19mm,top=20mm,bottom=20mm,headheight=15pt]{geometry}
+\usepackage{xcolor,booktabs,tabularx,array,enumitem,fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[colorlinks=true,linkcolor=Accent,urlcolor=Accent]{hyperref}
+\definecolor{Ink}{HTML}{152837}
+\definecolor{Muted}{HTML}{455D69}
+\definecolor{Accent}{HTML}{08645F}
+\definecolor{Mist}{HTML}{EAF5F2}
+\definecolor{PaperBlue}{HTML}{EAF0F5}
+\definecolor{Alert}{HTML}{8C4B13}
+\definecolor{Sand}{HTML}{FBF1E3}
+\renewcommand{\familydefault}{\sfdefault}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\emergencystretch}{2em}
+\setlength{\tabcolsep}{6pt}
+\setlength{\fboxsep}{10pt}
+\renewcommand{\arraystretch}{1.2}
+\setlist{topsep=4pt,itemsep=3pt,parsep=0pt,leftmargin=*}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\bfseries\color{Accent} MUSE 4.0.2}
+\fancyhead[R]{\small\color{Muted} Maintainer's guide}
+\fancyfoot[R]{\small\color{Muted}\thepage}
+\renewcommand{\headrulewidth}{0.25pt}
+\newcommand{\sectionrule}{\par{\color{Accent}\rule{\linewidth}{0.7pt}}\par}
+\newcommand{\band}[2]{\par\noindent\colorbox{#1}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{#2}}\par}
+\newcommand{\diagramcaption}[1]{\par{\small\itshape\color{Muted}#1}\par}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\tikzset{
+  step/.style={draw=Accent!55,fill=Mist,rounded corners=3pt,align=center,
+    text=Ink,font=\small,minimum height=12mm,inner sep=4pt},
+  store/.style={step,draw=Muted!55,fill=PaperBlue},
+  inspect/.style={step,draw=Alert!60,fill=Sand},
+  go/.style={-{Stealth[length=2mm]},thick,draw=Accent},
+  lookup/.style={-{Stealth[length=2mm]},densely dashed,draw=Muted}
+}
+\hypersetup{pdftitle={MUSE 4.0.2 Maintainer's Guide},
+  pdfsubject={Operations, debugging and upgrades},pdfauthor={MUSE project documentation},
+  bookmarksopen=true,linktoc=all}
+\begin{document}
+\color{Ink}
+\thispagestyle{empty}
+\vspace*{15mm}
+{\large\bfseries\color{Accent} Model monitoring \enspace / \enspace MUSE 4.0.2\par}
+\vspace{8mm}
+{\fontsize{35}{41}\selectfont\bfseries Maintainer's guide\par}
+\vspace{5mm}
+{\Large\color{Muted} Operate the monthly pipeline, trace a faulty report and upgrade the code\par}
+\vspace{8mm}
+\sectionrule
+\vspace{5mm}
+
+MUSE ingests score data, compares production cohorts with reference data and turns monitoring summaries into Excel workbooks. A maintainer needs to know which inputs reached storage, which population a calculation used and which files Excel rendered. This guide follows those boundaries.
+
+\vspace{3mm}
+\begin{tabularx}{\linewidth}{@{}L{0.33\linewidth}Y@{}}
+\toprule
+\textbf{I need to\ldots} & \textbf{Start here}\\
+\midrule
+Find a failed or stale output & \hyperref[sec:triage]{Diagnose and recover} \\
+Find a path, mapping or log & \hyperref[sec:ingest]{Ingestion, metadata and storage} \\
+Explain a KPI or a colour & \hyperref[sec:metrics]{Calculations and Excel reporting} \\
+Test a change and ship a wheel & \hyperref[sec:release]{Testing, upgrades and rollback} \\
+\bottomrule
+\end{tabularx}
+
+\vspace{8mm}
+\band{PaperBlue}{\textbf{Scope.} This guide was checked against the supplied source export dated 5 November 2026 and the original Professional Handbook, Revision 5. Code behavior described here comes from static inspection. Confirm the installed wheel, active metadata, storage paths and reference files on the target environment. No live MUSE run or regression suite was executed for this guide.}
+
+\vfill
+{\small\color{Muted} Documentation edition \enspace / \enspace 4 December 2026\par}
+\clearpage
+\tableofcontents
+
+\section{Architecture and command map}\label{sec:architecture}
+
+The CLI in \path{muse/__main__.py} dispatches into \path{muse/core/}. The core modules resolve the entity, storage backend and score scope. The calculation and Excel implementations live in \path{muse/utils/}. The most useful debugging boundary is a persisted artifact that can be inspected independently of the next command.
+
+\begin{center}
+\begin{tikzpicture}[node distance=4mm and 3.5mm]
+  \node[store,text width=31mm] (stage) {Staged CSV\\production or reference};
+  \node[step,text width=31mm,right=of stage] (upload) {\texttt{upload}\\parse and validate};
+  \node[store,text width=33mm,right=of upload] (accepted) {Accepted CSVs\\and raw backup};
+  \node[step,text width=31mm,right=of accepted] (summarise) {\texttt{summarise}\\select and calculate};
+  \node[store,text width=31mm,below=of summarise] (summary) {Summary CSVs\\and opinion JSON};
+  \node[step,text width=33mm,left=of summary] (excel) {\texttt{excel}\\select split and render};
+  \node[store,text width=31mm,left=of excel] (workbook) {Workbook\\under \texttt{raw/reports}};
+  \draw[go] (stage) -- (upload);
+  \draw[go] (upload) -- (accepted);
+  \draw[go] (accepted) -- (summarise);
+  \draw[go] (summarise) -- (summary);
+  \draw[go] (summary) -- (excel);
+  \draw[go] (excel) -- (workbook);
+\end{tikzpicture}
+\diagramcaption{Figure 1. Monthly data flow. Upload, summary and Excel each resolve metadata for their own stage.}
+\end{center}
+
+\small
+\begin{tabularx}{\linewidth}{@{}L{28mm}L{52mm}Y@{}}
+\toprule
+\textbf{Command} & \textbf{Start in \texttt{muse/core/}} & \textbf{Effect and first artifact to inspect}\\
+\midrule
+\texttt{setup} & \path{create_folders.py} & Creates the score storage structure and installs metadata when applicable. Check the score root and effective \path{metadata.json}.\\
+\texttt{upload} & \path{upload_data.py} & Writes accepted CSV slices, raw copies and an input log. \texttt{-t} selects training data while the command still uses the production log branch.\\
+\texttt{summarise} & \path{summarise.py} & Reads accepted data and writes per-scope summaries. \texttt{-t} selects the test log branch and writes to the usual summary paths.\\
+\texttt{excel} & \path{excel.py} & Reads summary files and writes a local XLSX that is then copied or uploaded to report storage.\\
+\texttt{file} & \path{upload_download.py} & Transfers selected documents. The default downloads. The literal flag \texttt{-upload} sends local files to object storage.\\
+\texttt{history} & \path{history.py} & Builds the score history from stored logs. Inspect the history inputs when a historical listing disagrees with a workbook.\\
+\texttt{report}, \texttt{campaignfm} & \path{report.py}, \path{create_campaign_fm.py} & Build date-based report and campaign outputs. Trace these branches separately for campaign or aggregate issues.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\texttt{history} reads production logs through the object-storage branch. For \texttt{report}, \verb|create_report| in the export sets \verb|source_path| to an empty string and then calls \verb|.iterdir()| on it. If that entry point fails before reading logs, compare the installed implementation and its source directory initialization. \texttt{campaignfm} reads the campaign and inventory from the central technical catalog and joins on a key built from Project ID and Perimeter ID.
+
+\section{Run and validate a monthly cycle}\label{sec:cycle}
+
+\begin{enumerate}
+\item \textbf{Identify the scope.} Record the installed build, entity, score, subscore, operational split, cohort month, effective metadata and approved reference. Confirm the stage and score roots. For a new score, inspect \texttt{setup} and the starter metadata before ingesting data.
+\item \textbf{Validate the extract.} Record staged file identity, expected row count, exposure and outcome counts at the agreed grain. Follow the input checks in Section~\ref{sec:ingest}. Upload a reference only when onboarding or when a reference change is intended.
+\item \textbf{Verify acceptance before calculating.} Use the input log and exact stored CSV keys. Reconcile stored counts and dates to the intended scope. If any file failed, identify what was written before retrying.
+\item \textbf{Verify summaries before rendering.} Confirm the split folders and latest populated cohort, the actual input series and the needed CSVs and opinion JSON. Repeat the check for one configured split where relevant.
+\item \textbf{Verify publication.} Open the workbook from the final report location. Check the month, split, sheet presence, one representative numeric cell and an overall status or colour against the exact summary version. Record the artifacts and the analytical reviewer.
+\end{enumerate}
+
+For example, the following POSIX shell commands use an existing test score. Set all variables to the isolated environment's approved values and use a staging directory that contains only the intended production input. By default the commands read the score-root metadata. Inspect each command's artifacts before invoking the next.
+
+\begin{verbatim}
+muse --version
+muse upload --entity "$ENTITY" --score-folder-name "$SCORE" \
+  --dir-path-data "$STAGED_INPUT"
+muse summarise --entity "$ENTITY" --score-folder-name "$SCORE"
+muse excel --entity "$ENTITY" --score-folder-name "$SCORE"
+\end{verbatim}
+
+\band{Sand}{\textbf{Run in isolation when reproducing a defect.} Use a separate storage root or object namespace and an isolated workbook working directory. Running from a throwaway shell directory alone still leaves the configured storage paths active.}
+
+\section{Diagnose and recover}\label{sec:triage}
+
+Start with the exact entity, score, subscore, split and expected cohort. Record the current workbook location and version, terminal output, and input and summary artifact IDs before issuing another command. The score-root path in the table below is the one resolved for the command and backend in use.
+
+\begin{center}
+\begin{tikzpicture}[node distance=4mm and 12mm]
+  \node[step,text width=54mm] (scope) {Scope the incident\\score, split, month and build};
+  \node[step,text width=54mm,below=of scope] (rows) {Accepted CSVs correct\\for this scope?};
+  \node[step,text width=54mm,below=of rows] (stats) {Exact summary files current\\and numerically consistent?};
+  \node[step,text width=54mm,below=of stats] (render) {Workbook matches\\the selected summary?};
+  \node[store,text width=54mm,below=of render] (handoff) {Confirm the published copy\\and record evidence};
+  \node[inspect,text width=61mm,right=of rows] (upload) {Inspect staged input, metadata,\\input log and written keys};
+  \node[inspect,text width=61mm,right=of stats] (summary) {Inspect files read, split, window,\\reference and summary logs};
+  \node[inspect,text width=61mm,right=of render] (excel) {Inspect split selection, Excel\\reader, working file and copy};
+  \draw[go] (scope) -- (rows);
+  \draw[go] (rows) -- node[left,font=\scriptsize]{Yes} (stats);
+  \draw[go] (stats) -- node[left,font=\scriptsize]{Yes} (render);
+  \draw[go] (render) -- node[left,font=\scriptsize]{Yes} (handoff);
+  \draw[lookup] (rows) -- node[above,font=\scriptsize]{No} (upload);
+  \draw[lookup] (stats) -- node[above,font=\scriptsize]{No} (summary);
+  \draw[lookup] (render) -- node[above,font=\scriptsize]{No} (excel);
+\end{tikzpicture}
+\diagramcaption{Figure 2. Incident flow. The first failing check identifies the earliest stage to investigate.}
+\end{center}
+
+\small
+\begin{tabularx}{\linewidth}{@{}L{34mm}Y Y@{}}
+\toprule
+\textbf{Symptom} & \textbf{Collect first} & \textbf{Check next}\\
+\midrule
+CLI cannot start & Traceback, Python interpreter, import path, installed distribution and command help. & Compare against CI runtime and the packaged dependencies. Confirm private package access where required.\\
+Wrong folder, missing JSON or permission error & Effective metadata directory, exact backend and target key. & Check existence, type and permissions for the running identity. Resolve the supplied metadata override on the selected backend.\\
+Upload returns but the month is missing & \path{raw/log/log_prod/} input log named \path{MUSE_Input_Log_*.txt}, staged file and accepted keys. & Find the first per-file error. Check date label, mapped columns, actual split names and reconciliation before retrying.\\
+Summary is absent, stale or partial & \path{MUSE_Summarise_Log_*.txt} in \path{raw/log/log_prod/} or \path{raw/log/log_test/}, terminal logs, and versions of expected files. & Match \path{datasets} inputs, effective split, dates and availability of both classes. Determine which tables were written in the current run.\\
+Workbook missing or stale & Summary folder, command output, local working file and copy under \path{raw/reports/}. & Check required summary files, explicit subscore handling, final rename and upload or copy. Compare version IDs or checksums where available.\\
+Gini, PSI or colour differs & Exact sheet and cell label, displayed month, published workbook and summary version. & Identify monthly versus rolling value, then verify report reference, threshold boundary and formatting. See Section~\ref{sec:metrics}.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\subsection{Choose the earliest safe restart}
+
+If accepted inputs and metadata are correct and only the workbook is faulty, rebuild Excel from the verified summaries. If summary rows are stale or inconsistent, preserve the current files, rebuild the affected summaries from known accepted inputs, check that each required artifact belongs to the new run, then render again. If accepted rows or the reference changed, reconcile or restore that state before recalculating. Verify the actual write set before retrying a failed or interrupted command. A command may have written some files before failing or returning an error in the log.
+
+The handoff should identify the command and timestamp, deployed build, active metadata, staged input and accepted keys, expected and observed counts and exposure, summary files, workbook identity and any residual differences. Include the first actionable error or a reproducible fixture. Keep raw production records in their approved storage.
+
+\section{Ingestion, metadata and storage}\label{sec:ingest}
+
+\subsection{Resolve the score root and the effective metadata}
+
+For \texttt{setup}, \texttt{upload}, \texttt{summarise} and \texttt{excel}, the 4.0.2 CLI routes \texttt{ch} and \texttt{gns} to the local filesystem branch and other configured entities to Sparrow object storage. Resolve the names through \texttt{muse/config.py}. For upload, the object path is \texttt{<bucket>/<root>/<score>} (the configured object root is \texttt{data}). The local path is \texttt{<root>/<entity-folder>/<score>}. The staged input can be under a separate approved prefix. Confirm both paths with a read-only listing before running a writer.
+
+The loaders in \texttt{muse/utils/utils.py} resolve \texttt{metadata.json} inside the directory supplied to \verb|--metadata-path|, or in the score root when the option is empty. A supplied directory with no JSON file does not fall back to the score root. Check the directory on the selected backend, capture the loader message and distinguish a missing file from an unreadable file or invalid JSON. Record the effective location and checksum or version ID. \texttt{setup} can create folders and install starter metadata and changes storage state. The override changes metadata lookup while upload, summary and Excel still derive destinations from the entity and score.
+
+The starter structure comes from \verb|REFERENCE_METADATA| in \path{muse/config.py}. Start a new score from the full structure used by the target installation. This fragment shows how source headers are declared for a hypothetical extract. Replace these names with the actual headers, and retain the other settings required for the score.
+
+\begin{verbatim}
+{
+  "main_cols": {
+    "Date": "COHORT_MONTH", "Score": "MODEL_SCORE",
+    "TODU": "EXPOSURE", "Decile": "MODEL_DECILE", "Due": "AMOUNT_DUE"
+  },
+  "csv_requirements": {"sep": ";", "encoding": "UTF-8", "decimal": "."}
+}
+\end{verbatim}
+
+\subsection{Preflight the CSV with the actual configuration}
+
+Agree the source grain, account or record key, exposure units, population and outcome maturity with the data owner. A typical source key is account plus generation month. For a monthly file, check the exact month (for example \texttt{202610}), uniqueness on the agreed key, expected row count, exposure total and outcome class counts. The inspected upload writer saves score slices as CSVs without deduplicating on a business key. Reconcile production and reference definitions before comparing metrics.
+
+\begin{description}
+  \item[Parsing.] \verb|update_csv_requirements| resolves delimiter, encoding, decimal and optional thousands separator. Its defaults without overrides are semicolon, ISO-8859-1 and decimal point. If both \texttt{sep} and \texttt{separator} are present, \texttt{separator} wins. Parse a small extract with those settings and inspect actual header tokens and column types. A one-column read commonly means the wrong separator.
+  \item[Mapping.] In \verb|main_cols|, map each canonical role to one exact source header, for example \texttt{"TODU": "EXPOSURE"}. Check \texttt{Date}, \texttt{Score}, \texttt{TODU} and \texttt{Decile}, including the numeric formats and score direction used downstream. Check duplicate headers and collisions after mapping, keep optional split names distinct from main fields, and check full coverage for \verb|column_translations|. Values absent from a translation dictionary map to null.
+  \item[Outcome and deciles.] The standard outcome path checks for at least one of \texttt{Due}, \texttt{Paid}, \texttt{Risky} and \texttt{Good}. It fills missing \texttt{Due} from \texttt{Paid}, \texttt{Risky} or \texttt{Good} in that order, then fills missing complementary fields. Rows still missing \texttt{Due} can be dropped. Verify the binary labels, class counts and amount reconciliation. \verb|se_data=false| bypasses that outcome consistency block. The acceptance function evaluates its decile check eagerly, so include \texttt{Decile} in a fixture even when testing conditional branches. \verb|decile_shift=false| subtracts one before the stored 0--9 range check.
+  \item[Subscores and features.] For the single-score route use an empty \verb|score_names| list and omit the canonical \texttt{Score Name} input column. Upload uses \texttt{datasets} for storage. For named subscores, verify each actual \texttt{Score Name} against \verb|score_names|, including spelling and case. Storage subfolder names are lowercased. If using \texttt{VARNAME}/\texttt{VARVALUE} columns, verify stable pairings and unique names across rows. Review nulls and feature types before upload. The acceptance function rejects configured categorical features with more than ten distinct non-null values.
+\end{description}
+
+\subsection{Follow one upload and reconcile the writes}
+
+\verb|core/upload_data.py::run_upload_data| loads metadata, dispatches each input to \verb|utils/upload.py::upload_data| and writes its log at the end. Use a single staged file when investigating an error. The file handler reads the CSV, checks variable names, logs the optional recalculated-versus-observed score comparison, then runs \texttt{consistency} and \texttt{acceptance} in \verb|utils/data_validation.py|. It splits accepted rows by score and writes the score slice, then reserialises a raw backup if its accumulated log contains no \texttt{Error}. The final log write is separate. An exception can leave earlier artifacts in place.
+
+\begin{verbatim}
+<score-root>/
+  metadata.json
+  <subscore>/production_data/        accepted production CSVs
+  <subscore>/training_data/          accepted reference CSVs
+  <subscore>/summaries/<split>/      summary CSVs and opinion.json
+  raw/                              reserialised input CSVs
+  raw/log/{log_prod,log_test}/        input and summary logs
+  raw/reports/                      final workbook copies
+\end{verbatim}
+
+\begin{description}
+  \item[Accepted rows.] Read \verb|<subscore>/training_data/| for the training flag \texttt{-t} or \verb|<subscore>/production_data/| by default, both under the score root. Reopen the exact written key and reconcile date, row count, exposure and target distribution by subscore. The key embeds the score, \verb|_nocritere| marker and generation derived from row index label \texttt{1}. Use the log's \texttt{Data stored in} entries to identify the exact keys. The stats loaders filter on \verb|_nocritere| and a lowercase \texttt{csv} suffix.
+  \item[Raw and logs.] \texttt{raw/} contains a reserialised DataFrame from the input branch. Preserve the staged extract separately for byte-level provenance. \verb|raw/log/log_prod/| contains \verb|MUSE_Input_Log_*.txt| for both training and production uploads. Use the first file-specific error and compare the stored CSVs to the submitted inventory. Earlier objects can be present without a completed log. A zero exit or the CLI's upload recap alone provides insufficient evidence of acceptance.
+  \item[Replacement.] Accepted and raw output names are derived from score and generation, and their writers open the destination for writing. The same key can be replaced. Treat an interrupted upload as a potentially partial write. Compare object versions or checksums before retrying and keep both the staged input and the last validated state.
+\end{description}
+
+\subsection{Failures worth reproducing before changing ingestion}
+
+\begin{itemize}
+  \item \textbf{Missing generation or \texttt{KeyError: 1}.} Inspect the frame after consistency filtering. Generation comes from \verb|df_low["date"].loc[1]| when \texttt{Date} exists. A one-row file or a dropped label \texttt{1} can fail there. Multi-month inputs can get a key derived from a single row. Include those cases in an isolated regression, and decide the supported month and naming contract before changing discovery rules.
+  \item \textbf{Exposure check reports zero percent despite non-positive rows.} \texttt{consistency} calculates the percentage with floor division, so a subset smaller than the full frame shows zero. The non-error path also floors small values to \texttt{0.0001}. Check source counts and exposure independently. Test cases on both sides of the intended tolerance before changing the formula.
+  \item \textbf{Missing subscore rows or misleading recap.} \texttt{acceptance} checks whether any input name matches the configured list, while the writer emits slices only for configured names. Compare all names and reconcile the per-subscore row counts. Test a file with both recognised and unrecognised values. To change errors, inspect both the write gate in \texttt{upload.py} and the text parsers \verb|process_file_log| and \verb|get_upload_log| in \texttt{utils.py}.
+  \item \textbf{The first file parses but a later file changes types.} \texttt{run\_upload\_data} passes the same metadata into each upload. The CSV writer path removes \texttt{thousands} from the shared parse settings. If extracts rely on that setting, reproduce with two staged files and compare the effective parse options for each file.
+\end{itemize}
+
+When recovering, preserve the current keys and logs, locate the previous accepted versions and compare the same score, generation and subscore. If a replacement is necessary, agree the exact keys and versions with the storage owner, restore through the approved backend procedure and verify the data again before rebuilding summaries. In \verb|core/upload_download.py| the \texttt{file} command selects object keys by substring and pairs names to keys by position. Inspect exact matches and avoid relying on bulk transfer as a restore mechanism.
+
+\section{Calculations and Excel reporting}\label{sec:metrics}
+
+\subsection{Which inputs produced this summary?}
+
+Start with \texttt{muse/core/summarise.py}, function \verb|run_summarise|.
+It creates a single \texttt{StatMaker} for the \texttt{datasets} folder, reads
+its training and production CSVs, and computes results for
+\verb|GLOBAL__GLOBAL| plus eligible values of each configured \verb|op_splits|
+column. A split column with more than ten distinct non-null values does
+not produce category splits. Check category labels and row counts against the
+rows actually read.
+
+In this export the same \texttt{StatMaker} and split frame feed each recognized
+subscore output directory. The folder name and the input inventory printed in
+the summary log can therefore point to a named subscore while the calculator
+read \texttt{datasets}. Compare deliberately different subscore and
+\texttt{datasets} input fixtures before changing this behavior.
+
+The renderer has a separate scope check. In \verb|create_excel_file|,
+an explicit \verb|--subscore-folder-name| only passes validation for an
+existing \texttt{datasets} folder and renders \verb|GLOBAL__GLOBAL|.
+With the option omitted, it iterates recognized folders and filters the
+available split folders by \verb|op_splits| and the global prefix.
+When a named report is missing, verify which branch was used and inspect
+which files were actually produced. The explicit-argument branch can log an
+error and still return control to the CLI.
+
+\texttt{StatMaker.read\_prod\_df} in \verb|muse/utils/stats_maker.py| filters
+for filenames containing \verb|_nocritere| and ending in lowercase \texttt{csv}.
+When its report directory listing is nonempty it limits the sorted file list
+and then limits sorted distinct dates, using
+\verb|[-Variables.nb_generation_gini.value + 1:]| in both places. The export
+sets that constant to 18, so the slice retains up to 17 entries at each step.
+Capture the actual files and row dates during a discrepancy, especially when
+first and subsequent runs disagree. \verb|read_train_df| reads matching
+training files from the same \texttt{StatMaker} directory.
+
+\subsection{Rolling windows and calculation rules}
+
+Both rolling implementations use dates in first-occurrence order from
+\verb|Date.unique()|. The first candidate uses the sixth distinct date as the
+upper bound and the first distinct date as the lower bound. Compare dates,
+order, gaps, and class coverage before comparing the metrics. The illustrative
+sequence below assumes ascending \texttt{YYYYMM} strings and deliberately
+skips some calendar months.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Observed date & Jan & Feb & Apr & May & Jul & Oct \\
+\midrule
+Rolling Gini $(s,e]$ & -- & Yes & Yes & Yes & Yes & Yes \\
+Rolling PSI $[s,e]$ & Yes & Yes & Yes & Yes & Yes & Yes \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{description}
+\item[Rolling Gini.] \texttt{RollingGini.}\verb|calculate_gini_rolling_six_months|
+in \verb|muse/utils/rolling_gini.py| selects $s < d \le e$. It calls
+\verb|new_deciles| in \verb|muse/utils/rolling_gini_utils.py| for each window.
+The helper adds small random jitter to scores before forming quantile bands
+and uses \verb|risk_score| for band orientation. For tied scores pin row order
+and random state in a regression test. The grouped calculator sums
+\texttt{Good} and \texttt{Risky} by \texttt{New Decile}, clips aggregate counts
+at zero, orders bands by descending observed bad rate, and integrates
+cumulative bad share against cumulative good share using trapezoids.
+It returns $2\,\mathrm{AUC}_{\mathrm{grouped}}-1$ and returns NaN if either
+class total is zero.
+
+\item[Rolling PSI.] \texttt{Rolling\_PSI.}\verb|calculate_rolling_psi|
+in \verb|muse/utils/rolling_psi.py| selects $s \le d \le e$. It compares the
+current production window with the training frame. In
+\verb|muse/utils/rolling_psi_utils.py|, \verb|stability_index_oot| publishes the
+PSI calculated from \texttt{Decile} under the name \texttt{Score} and rounds
+to three decimals. \verb|get_psi| uses reference percentiles for a non-categorical
+feature with more than 30 distinct reference values and the categorical path
+otherwise. Confirm actual bin edges and category alignment, including new
+categories and values beyond the reference range. \verb|sub_psi| floors each
+share at $10^{-6}$ before computing $(e_i-a_i)\ln(e_i/a_i)$.
+
+\item[Other views.] Monthly Gini derives from the decile evolution results
+in \verb|muse/utils/siclid_stats.py|. Monthly PSI goes through
+\texttt{StabilityIndex} in \verb|muse/utils/stability_index.py|. For feature
+information value, \verb|InformationValue.iv_woe| in
+\verb|muse/utils/information_value.py| uses ten bins for numeric features
+and floors each bucket's event and non-event numerators at 0.5. Pin these
+outputs and rolling indicators separately when comparing versions.
+\end{description}
+
+\subsection{Trace one workbook value}
+
+\begin{enumerate}
+\item \textbf{Identify the view.} Record workbook version, subscore, split, sheet,
+row label, displayed units and reporting period. With \verb|se_data| enabled,
+\texttt{Synthesis} reads the last monthly Gini from \verb|new_decile_evolution.csv|.
+\verb|Final_Color| reads rolling values and is added when both latest rolling
+CSVs load. A workbook filename uses the date returned by
+\texttt{IndividualExcelMaker.synthesis}. Check each rolling artifact's
+\texttt{Date} and \texttt{Segment} fields independently.
+
+\item \textbf{Match the persisted row.} In the selected
+\texttt{summaries/<split>/} folder, compare \texttt{Gini Value} with the
+\texttt{Gini} field of \verb|Last_rolling_6M_gini.csv| and \texttt{PSI Value}
+with the \texttt{Score} field of \verb|Last_rolling_Score_6M_PSI.csv|.
+\texttt{StatMaker.all\_stats} takes the final row of each rolling series
+to produce these files. Look for its companion full series and check
+\texttt{opinion.json} separately. \texttt{run\_summarise} writes outputs
+individually and logs omitted or failed tables. A stale CSV can still be
+present after a rerun, so match timestamps or version IDs across the batch.
+
+\item \textbf{Verify reference and presentation.} See
+\verb|IndividualExcelMaker.get_training_stats| and
+\verb|final_color_gini_PSI| in \verb|muse/utils/excel_creator.py|. The latter
+uses the report reference Gini from \verb|training_stats.csv| or applicable
+metadata \verb|reference_values|, rounds it to three decimals, and combines
+the worse of the two colours. Its PSI branch assigns orange at exactly 0.10,
+while the displayed reference table includes 0.10 in the lowest band. Test
+boundary values and missing data in the renderer. If rolling Gini is NaN,
+check the missing-class case first. The comparison branches leave its colour
+unset, so colour combination can fail.
+
+\item \textbf{Localise the first mismatch.} If the cell differs from the CSV,
+check which summary directory \texttt{read\_df} used, numeric format, and
+the workbook copy in \texttt{raw/reports} versus the local output.
+If the CSV disagrees with a recomputation, compare the effective metadata,
+training version, contributing dates, row order and split counts. If the rows
+disagree with the original export, return to the upload and accepted data
+checks in Section~\ref{sec:ingest}.
+\end{enumerate}
+
+\subsection{Worked Gini check}
+
+\noindent\begin{minipage}[c]{0.59\linewidth}
+For a synthetic check starting after date selection and band assignment, use
+two bands with (good, bad) counts $(0,2)$ and $(2,1)$. The bad rates are
+$1$ and $1/3$, giving cumulative (good, bad) shares
+$(0,0)$, $(0,2/3)$ and $(1,1)$. The trapezoidal area is $5/6$ and the grouped
+Gini is $2/3$.
+\end{minipage}\hfill
+\begin{minipage}[c]{0.36\linewidth}
+\centering\scriptsize
+\setlength{\unitlength}{0.88pt}
+\begin{picture}(124,105)
+  \put(19,15){\vector(1,0){80}}
+  \put(19,15){\vector(0,1){80}}
+  \multiput(19,15)(6,6){13}{\circle*{0.9}}
+  \thicklines
+  \put(19,15){\line(0,1){48}}
+  \put(19,63){\line(3,1){72}}
+  \put(19,63){\circle*{2.8}}
+  \put(91,87){\circle*{2.8}}
+  \put(19,100){\makebox(0,0)[l]{Cumulative bad share}}
+  \put(58,2){\makebox(0,0){Cumulative good share}}
+  \put(15,63){\makebox(0,0)[r]{$2/3$}}
+  \put(91,10){\makebox(0,0)[t]{$1$}}
+  \put(15,10){\makebox(0,0)[tr]{$0$}}
+  \put(94,89){\makebox(0,0)[l]{$(1,1)$}}
+\end{picture}
+\end{minipage}
+\diagramcaption{Figure 3. Grouped Gini fixture. The diagonal is the equal-share baseline.}
+
+For an isolated regression, first assert the grouped result.
+Then use matching, fresh rolling CSVs and valid renderer reference inputs,
+generate a workbook, locate \texttt{Gini Value} by its label in
+\verb|Final_Color|, and compare the underlying numeric cell to the CSV before
+checking the display or colour. The arithmetic is an illustrative fixture.
+An upload-to-workbook test and deployment parity require a complete checkout
+or installed release with the report assets.
+
+\section{Testing, upgrades and rollback}\label{sec:release}
+
+\subsection{Reproduce the runtime}
+
+Work from the approved Git checkout in an isolated environment. The export declares Python 3.11 or later in \texttt{pyproject.toml}, and \texttt{.gitlab-ci.yml} selects Python 3.12.4. Use the CI runtime for the first reproduction. Use the project's Poetry version and configured internal package source, which supplies dependencies such as \texttt{sparrow-objs} and \texttt{datalab-logging}. Retain the resolved dependency list with the run evidence. Look for the lock used by CI in the checkout. If there is no lock, preserve the baseline resolution before upgrading. Use a complete checkout or installed wheel with the workbook assets, including those under \path{muse/flags/}.
+
+\begin{verbatim}
+poetry env use python3.12
+poetry install --with dev
+poetry run python -m pip show muse
+poetry run python -c "import muse; print(muse.__file__)"
+poetry run python -m muse --version
+poetry run python -m muse --help
+\end{verbatim}
+
+Run these commands from the checkout with the intended Python 3.12 interpreter on the path. Record the commit, Python patch version, package version, import path and wheel hash when applicable. \texttt{muse/\_\_init\_\_.py} reads the installed distribution version and falls back to \texttt{4.0.2} when that distribution is missing. In the clean wheel smoke environment, run the import and CLI checks from outside the checkout so the import comes from the installed wheel. For import errors, check the selected interpreter, resolved dependencies and index access before changing application code.
+
+\subsection{Use the existing tests, then prove a successful run}
+
+\begin{verbatim}
+poetry run python -m pytest --collect-only -q
+poetry run python -m pytest tests/unit/test_cli.py tests/unit/test_version.py
+\end{verbatim}
+
+Start with collection to see which tests run. The active \texttt{tests/integration/test\_cli.py} cases for setup, production upload, training upload and Excel expect exit code 1 after the NAS migration. Several suites, including the examples in \texttt{test\_upload\_data.py} and \texttt{test\_data\_validation.py}, contain disabled tests. Some fixtures use an absolute Sparrow sample-data path defined in \texttt{tests/helpers/variables.py}. A passing run of the existing suite therefore leaves successful ingestion and rendering to be demonstrated. For a CLI failure, retain the exception and output from \texttt{CliRunner.invoke} along with the stage log.
+
+Isolate the storage root or object namespace explicitly before any test that writes. The temporary working directory supplied by \texttt{CliRunner.isolated\_filesystem()} cannot redirect absolute paths or object-storage clients. In this snapshot, \texttt{upload -t} selects training data and still uses production mode. \texttt{summarise -t} selects the test log directory and writes the usual summaries. Run write-path checks against isolated copies with the relevant backend, and record the keys present before and after each command.
+
+\paragraph{A fixture for changes to the monthly pipeline.}
+Freeze a small reference, metadata and production CSVs with a known global population, one configured split and gapped month coverage. Include both outcome classes and a separate one-class case. For subscore changes, give the named subscore and \texttt{datasets} deliberately different distributions so you can tell which inputs were used. Execute setup, reference upload, production upload, summarise and Excel through their CLI entry points. Run the same fixture on the baseline and candidate in separate isolated locations. Check these boundaries in order.
+
+\begin{enumerate}
+\item \textbf{Intake.} Match accepted keys, period coverage, row counts and exposure totals to the fixture and reconcile any documented exclusions. Verify the selected metadata and reference. Submit a bad header or missing required mapping and check both the diagnostic and the actual write set.
+\item \textbf{Summaries.} Check the global and configured split artifacts, included months, nulls and numeric values. For Gini and PSI, include the month at each lower bound and specify the reference and tolerance before running. Confirm the outcome for missing history and for a missing class. Compare by keys and also check order where it affects windows or presentation.
+\item \textbf{Workbook.} Reopen the generated XLSX and check expected tabs, representative stored numbers, number formats, final colour rules and chart input ranges. Remove one summary in a separate fixture run and record how the renderer handles it. Save the workbook together with the summary inputs used to render it.
+\item \textbf{Recovery.} Repeat the same monthly input and inject a write failure in isolation. Inventory changes across data, metadata, logs, summaries and workbooks. Use the inventory to determine the earliest safe restart and assert the resulting artifact set matches the intended scope.
+\end{enumerate}
+
+For a bug fix, capture the failing assertion on the baseline and the passing assertion on the candidate. A parser change also needs data and summary checks. A metric change needs a documented change to the expected values and propagated workbook checks. A dependency upgrade needs the wheel smoke check and fixture parity unless a specific delta has been agreed.
+
+\subsection{Release the wheel and keep a recoverable baseline}
+
+\texttt{.gitlab-ci.yml} runs \texttt{test-pytest} and produces \texttt{test.xml} and \texttt{coverage.xml}. Its \texttt{build-wheel} job has a Poetry path using \texttt{poetry build --format wheel} and a pip fallback. The publish jobs route untagged builds to the internal snapshot repository under their configured rules and validate wheel version against the Git tag on the release path. Check those jobs and their evidence directly. The exported Sonar job allows failure and the wheel build has no explicit job dependencies. Before rollout, keep the test reports and exact wheel that passed the isolated run, then install that wheel in a clean environment and repeat the import and CLI smoke checks.
+
+\begin{enumerate}
+\item \textbf{Before the first write.} Record the last accepted wheel and dependency versions, the active metadata, the accepted reference and production data, and the affected summaries and workbooks. Record their version IDs or verified backup locations, as applicable. If a format changes, check whether the previous wheel can read candidate outputs and rehearse restoring the matching files or objects.
+\item \textbf{First controlled cycle.} Compare scope, counts and exposure, summary coverage and named workbook cells against the approved expectations. Use the stage logs and artifact identities to establish that they belong to the same run. Record acceptance for the candidate version before using the output for publication.
+\item \textbf{If acceptance fails.} Pause further writes for the affected score and preserve the failed logs and artifact versions. For an executable-only change, reinstall the previous wheel with its compatible dependencies and verify the import and CLI. Where data, configuration or outputs changed, restore the matching pre-upgrade versions or regenerate dependent artifacts from verified inputs. Reconcile the restored set before reopening writes. If a workbook was already distributed, record the affected version and follow the team's correction process.
+\end{enumerate}
+
+\section{Find the right place to make a change}\label{sec:changes}
+
+Follow the first artifact that a proposed change affects. Validate that boundary before comparing every downstream output.
+
+\small
+\begin{tabularx}{\linewidth}{@{}L{34mm}Y Y@{}}
+\toprule
+\textbf{Change requested} & \textbf{Start in the source} & \textbf{Verify before merging}\\
+\midrule
+New entity or storage migration & \path{muse/config.py}, \path{muse/__main__.py}, and \path{utils_minio.py} or \path{utils_not_minio.py} under \path{muse/utils/}. Trace path construction in each core command. & Check setup, metadata lookup, accepted data, logs and final workbook location on the affected backend. Check other supported backends when shared routing changes.\\
+CSV schema or mapping & \path{utils.py} for metadata and parse defaults, then \path{upload.py} and \path{data_validation.py} under \path{muse/utils/}. & Compare current and previous sample extracts, invalid rows, translated categories, accepted schema, partition names and row totals.\\
+Window, split or metric & \path{core/summarise.py}, \path{utils/stats_maker.py}, then the specific calculator from Section~\ref{sec:metrics}. & Pin rows, dates, split, reference and expected metric values. Check the persisted CSV schema and the workbook readers that depend on it.\\
+Excel label, chart or colour & \path{core/excel.py} and \path{utils/excel_creator.py}. Locate the sheet method and its source summary. & Reopen the workbook and check the stored value, visible label, chart source and formatting at the threshold. Compare the copied report with the local output.\\
+Dependencies and delivery & \path{pyproject.toml}, \path{.gitlab-ci.yml} and \path{tests/}. & Run the wheel smoke checks and successful monthly fixture in Section~\ref{sec:release}. Keep the previous wheel and compatible artifact versions.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\section{Source references and document build}\label{sec:source}
+
+\begin{itemize}
+\item \textit{MUSE 4.0.2 Professional Handbook}, corrected edition, Revision 5. The operating model and terminology follow the supplied handbook. Its architecture, storage, calculation and release chapters provide additional background.
+\item \textit{MUSE Full Source Export}, generated 5 November 2026. Module paths, commands and implementation behaviors in this guide refer to the supplied export. Search the named functions in the active checkout if line numbers differ from the export.
+\end{itemize}
+
+The LaTeX source contains the diagrams and requires no separate image files. With a TeX distribution that includes the packages declared in the preamble, build the document and its contents links with two passes.
+
+\begin{verbatim}
+pdflatex -interaction=nonstopmode -halt-on-error MUSE_Maintainer_Guide.tex
+pdflatex -interaction=nonstopmode -halt-on-error MUSE_Maintainer_Guide.tex
+\end{verbatim}
+
+\end{document}
